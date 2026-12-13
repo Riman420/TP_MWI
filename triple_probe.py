@@ -1,5 +1,7 @@
-# Script for calculating time-space plasma parameters from 3 multi-shot CSV files
+# Script for calculating and radially sorting time-space plasma parameters from 3 multi-shot CSV files
+# Outputs a single shared Time column followed by (ne, Te, Vp, beta) for each sorted probe position.
 import os
+import re
 import numpy as np
 import pandas as pd
 
@@ -11,78 +13,82 @@ import pandas as pd
 # beta = ne*Te/(nu0*B^2) = ne * Te * koeff; koeff = 0.0402; [beta] = %
 
 INPUT_FILES = {
-    'V_plus': 'V+.csv',
-    'V_float': 'Vf.csv',
-    'I_sat': 'Is.csv'
+    'V_plus': 'V+-06.csv',
+    'V_float': 'Vf-06.csv',
+    'I_sat': 'Is-06.csv'
 }
 
 OUTPUT_FILE = 'master_plasma_summary.csv'
-
-# Column pairs for each shot: (time_col_index, data_col_index)
-SHOT_COLUMNS = [
-    (0, 1),  # Shot 1: col 0 = Time, col 1 = Data
-    (2, 3)   # Shot 2: col 2 = Time, col 3 = Data
-]
+BASELINE_SAMPLES = 20  # Number of initial samples used for zero-level baseline shift
 
 # --- Core Functions ---
 
-def load_column(file_path, col_index):
-    """
-    Loads a specific column by 0-based index from a CSV file,
-    returning a cleaned numeric pandas Series and its original header.
-    """
+def load_csv_safely(file_path):
+    """Loads an entire multi-shot CSV file once into memory."""
     if not os.path.exists(file_path):
         print(f"Error: File not found at {file_path}")
-        return None, None
-
+        return None
     try:
-        # Read all columns, select by index, convert to numeric, and drop NaNs
-        df = pd.read_csv(file_path, usecols=[col_index])
-        original_header = str(df.columns[0])
-        data_series = pd.to_numeric(df.iloc[:, 0], errors='coerce').dropna().reset_index(drop=True)
-        return data_series, original_header
-
-    except (IndexError, ValueError):
-        print(f"Error: Column index {col_index} could not be read from {file_path}.")
-        return None, None
+        return pd.read_csv(file_path)
     except Exception as e:
-        print(f"Error: Unexpected error reading {file_path} (col {col_index}): {e}")
+        print(f"Error: Failed to read {file_path}: {e}")
+        return None
+
+
+def extract_clean_series(df, col_idx):
+    """Extracts a column by 0-based index, converts to numeric, and drops trailing NaNs."""
+    if col_idx >= df.shape[1]:
         return None, None
+    header = str(df.columns[col_idx]).strip()
+    series = pd.to_numeric(df.iloc[:, col_idx], errors='coerce').dropna().reset_index(drop=True)
+    return series, header
 
 
-def process_shot(folder_path, shot_num, time_col_idx, data_col_idx):
-    """Loads one shot's columns across the 3 files and computes Te, Vp, ne, and beta."""
-    print(f"\n--- Processing Shot {shot_num} (Time col {time_col_idx}, Data col {data_col_idx}) ---")
+def parse_radius(header):
+    """
+    Extracts numeric probe radius from headers like 'r5', 'r4.5', 'r14'.
+    Returns (float_radius, clean_label) or (float('inf'), header) if not matched.
+    """
+    clean_header = header.strip()
+    match = re.match(r'^r\s*(\d+(?:\.\d+)?)', clean_header, re.IGNORECASE)
+    if match:
+        r_val = float(match.group(1))
+        r_str = f"{r_val:g}"
+        return r_val, f"r{r_str}"
+    return float('inf'), clean_header
 
-    v_plus_path = os.path.join(folder_path, INPUT_FILES['V_plus'])
-    v_float_path = os.path.join(folder_path, INPUT_FILES['V_float'])
-    i_sat_path = os.path.join(folder_path, INPUT_FILES['I_sat'])
 
-    # 1. Load Time (from V+.csv) and the three signal columns
-    time_data, _ = load_column(v_plus_path, time_col_idx)
-    v_plus, header_vp = load_column(v_plus_path, data_col_idx)
-    v_float, _ = load_column(v_float_path, data_col_idx)
-    i_sat, _ = load_column(i_sat_path, data_col_idx)
+def process_position(df_vp, df_vf, df_is, pair_num, data_col_idx, expected_len):
+    """Processes one radial position's data column across V+, Vf, and Is DataFrames."""
+    v_plus, header_vp = extract_clean_series(df_vp, data_col_idx)
+    v_float, header_vf = extract_clean_series(df_vf, data_col_idx)
+    i_sat, header_is = extract_clean_series(df_is, data_col_idx)
 
-    # 2. Validation Checks (must happen before math/slicing)
-    if any(series is None for series in (time_data, v_plus, v_float, i_sat)):
-        return None, f"Shot {shot_num}: One or more columns failed to load."
+    # 1. Validation Checks
+    if any(s is None or s.empty for s in (v_plus, v_float, i_sat)):
+        return None, None, f"Pair {pair_num} (col {data_col_idx}): Missing or empty column data."
 
-    if not (len(time_data) == len(v_plus) == len(v_float) == len(i_sat)):
-        return None, (
-            f"Shot {shot_num}: Sample length mismatch "
-            f"(Time={len(time_data)}, V+={len(v_plus)}, Vf={len(v_float)}, Is={len(i_sat)})."
+    if len({header_vp, header_vf, header_is}) > 1:
+        print(f"Warning: Header mismatch at col {data_col_idx}: V+='{header_vp}', Vf='{header_vf}', Is='{header_is}'")
+
+    if not (len(v_plus) == len(v_float) == len(i_sat)):
+        return None, None, (
+            f"Probe '{header_vp}' (col {data_col_idx}): Sample length mismatch "
+            f"(V+={len(v_plus)}, Vf={len(v_float)}, Is={len(i_sat)})."
         )
 
-    # 3. Baseline Offset Removal (mean of first 20 samples)
-    v_plus = v_plus - v_plus.iloc[:20].mean()
-    v_float = v_float - v_float.iloc[:20].mean()
-    i_sat = i_sat - i_sat.iloc[:20].mean()
+    if len(v_plus) != expected_len:
+        print(
+            f"Note: Probe '{header_vp}' has {len(v_plus)} samples vs {expected_len} in first X column "
+            "(will trim to common minimum length)."
+        )
 
-    # 4. Time Shift (start at 0.0)
-    time_shifted = time_data - time_data.iloc[0]
+    # 2. Baseline Offset Removal (mean of first BASELINE_SAMPLES points)
+    v_plus = v_plus - v_plus.iloc[:BASELINE_SAMPLES].mean()
+    v_float = v_float - v_float.iloc[:BASELINE_SAMPLES].mean()
+    i_sat = i_sat - i_sat.iloc[:BASELINE_SAMPLES].mean()
 
-    # 5. Plasma Parameter Calculations
+    # 3. Plasma Parameter Calculations
     # Te [eV]
     Te = 1.44 * (v_plus - v_float)
 
@@ -101,17 +107,17 @@ def process_shot(folder_path, shot_num, time_col_idx, data_col_idx):
     # beta [%]
     beta = ne * Te_safe * 0.0402
 
-    # 6. Assemble 5-column DataFrame for this shot
-    # Uses shot number suffix (or swap in header_vp if you prefer original CSV header tags)
-    shot_df = pd.DataFrame({
-        f'Time_shot{shot_num}': time_shifted,
-        f'ne_shot{shot_num}': ne,
-        f'Te_shot{shot_num}': Te,
-        f'Vp_shot{shot_num}': Vp,
-        f'beta_shot{shot_num}': beta
+    # 4. Parse radius for sorting and build 4-column DataFrame (no duplicate Time column)
+    r_val, r_label = parse_radius(header_vp)
+
+    pos_df = pd.DataFrame({
+        f'ne_{r_label}': ne,
+        f'Te_{r_label}': Te,
+        f'Vp_{r_label}': Vp,
+        f'beta_{r_label}': beta
     })
 
-    return shot_df, None
+    return r_val, pos_df, None
 
 
 if __name__ == "__main__":
@@ -121,31 +127,69 @@ if __name__ == "__main__":
         print(f"Error: The folder '{folder_path}' could not be found.")
         exit()
 
-    shot_dataframes = []
+    df_vp = load_csv_safely(os.path.join(folder_path, INPUT_FILES['V_plus']))
+    df_vf = load_csv_safely(os.path.join(folder_path, INPUT_FILES['V_float']))
+    df_is = load_csv_safely(os.path.join(folder_path, INPUT_FILES['I_sat']))
+
+    if any(df is None for df in (df_vp, df_vf, df_is)):
+        print("Aborting: One or more required input files (V+.csv, Vf.csv, Is.csv) could not be loaded.")
+        exit()
+
+    # Extract and zero-shift the single master Time column from the first X column (col 0)
+    master_time, _ = extract_clean_series(df_vp, 0)
+    if master_time is None or master_time.empty:
+        print("Aborting: Could not read the first Time (X) column from V+.csv.")
+        exit()
+
+    master_time_shifted = master_time - master_time.iloc[0]
+
+    col_counts = {df_vp.shape[1], df_vf.shape[1], df_is.shape[1]}
+    if len(col_counts) > 1:
+        print(f"Warning: Column count mismatch across files (V+={df_vp.shape[1]}, Vf={df_vf.shape[1]}, Is={df_is.shape[1]}).")
+
+    min_cols = min(col_counts)
+    num_positions = min_cols // 2
+    print(f"Detected {num_positions} probe position(s) across {min_cols} columns.")
+
+    processed_positions = []  # Stores tuples of (r_val, pos_df)
     errors = []
 
-    for idx, (t_col, d_col) in enumerate(SHOT_COLUMNS, start=1):
-        df_shot, err = process_shot(folder_path, idx, t_col, d_col)
+    for pair_idx in range(num_positions):
+        d_col = pair_idx * 2 + 1  # Odd columns hold r5, r4.5, etc.; even X columns are skipped
+        r_val, df_pos, err = process_position(
+            df_vp, df_vf, df_is, pair_idx + 1, d_col, len(master_time_shifted)
+        )
         if err:
             errors.append(err)
         else:
-            shot_dataframes.append(df_shot)
+            processed_positions.append((r_val, df_pos))
 
     if errors:
-        print("\nErrors encountered:")
+        print("\nSkipped Positions / Errors:")
         for e in errors:
             print(f"- {e}")
 
-    if shot_dataframes:
-        # Trim to the shortest shot length so side-by-side concatenation has no trailing NaNs
-        min_rows = min(len(df) for df in shot_dataframes)
-        trimmed_shots = [df.iloc[:min_rows].reset_index(drop=True) for df in shot_dataframes]
+    if processed_positions:
+        # Sort by numeric probe position ascending (r0.5 -> r1 -> ... -> r14)
+        processed_positions.sort(key=lambda item: item[0])
+        sorted_dfs = [item[1] for item in processed_positions]
 
-        # Combine into a single 10-column DataFrame
-        master_df = pd.concat(trimmed_shots, axis=1)
+        # Trim master Time and all valid position DataFrames to the shortest common row length
+        min_rows = min(len(master_time_shifted), *(len(df) for df in sorted_dfs))
+        time_col_df = pd.DataFrame({'Time': master_time_shifted.iloc[:min_rows].reset_index(drop=True)})
+        trimmed_positions = [df.iloc[:min_rows].reset_index(drop=True) for df in sorted_dfs]
+
+        # Combine single Time column + all sorted (ne, Te, Vp, beta) blocks
+        master_df = pd.concat([time_col_df, *trimmed_positions], axis=1)
 
         output_path = os.path.join(folder_path, OUTPUT_FILE)
         master_df.to_csv(output_path, index=False)
-        print(f"\nSuccessfully created '{output_path}' with {len(master_df.columns)} columns and {len(master_df)} rows.")
+
+        sorted_labels = [df.columns[0].replace('ne_', '') for df in trimmed_positions]
+        print(f"\nSorted radial order: {', '.join(sorted_labels)}")
+        print(
+            f"Success: Processed {len(trimmed_positions)}/{num_positions} positions -> "
+            f"'{output_path}' ({len(master_df.columns)} columns, {len(master_df)} rows)."
+        )
     else:
-        print("\nNo valid shots were processed. Output file was not created.")
+        print("\nNo valid probe positions were processed. Output file was not created.")
